@@ -462,6 +462,7 @@ class Node:
         healthy = running and len(health) == 5 and all(h["ok"] for h in health.values())
         now = time.monotonic()
         complete = True
+        allow_retry = not self.updates.state.get("pending")
         if owned and self.processes.children and self.updates.state.get("pending") and self.updates.state.get("trial_started") and hasattr(self, "business_probation"):
             with self.lock:
                 metrics = dict(self.bus_metrics)
@@ -475,6 +476,12 @@ class Node:
             problem = self.business_probation.assess(metrics, now-sample_age) if fresh else None
             if not complete and time.time()-self.updates.state.get("trial_started_at",time.time()) > 240:
                 problem = "candidate_business_metrics_unavailable"
+            # A qualified owner can retry the reader during probation, but
+            # never conceal stale telemetry, stalled delivery or a different SHA.
+            qualification = self.updates.state.get("qualification") or {}
+            allow_retry = (complete and not problem and qualification.get("status") == "passed"
+                           and bool(qualification.get("sha"))
+                           and qualification["sha"] == self.updates.state["current"]["sha"])
             if problem:
                 # Fence/demote via the ordinary unhealthy path. Rollback occurs
                 # after ownership is removed, never by swapping an active tree.
@@ -492,12 +499,12 @@ class Node:
             local_ok = (self.preflight_result["ok"] and 0 <= now-self.preflight_at < 90
                         and not self.maintenance and not getattr(self, "operator_maintenance", False))
             prepared = local_ok and (healthy if owned else True)
-            # This exception can only retain an existing, verified installation.
+            # Retention grants no readiness or trial credit.
             # Never mask a probation failure or make it a promotion candidate.
             retry = getattr(self, "rfid_retry", None)
             recovering = bool(retry and retry[0] == lease["epoch"] and 0 <= now-retry[1] <= 15)
             isolated = bool(running and local_ok and not healthy and not state["faulted"]
-                            and not self.updates.state.get("pending")
+                            and allow_retry
                             and self.cfg.get("retain_on_rfid_outage", True) is True
                             and rfid_only(health, recovering=recovering))
             if not isolated:

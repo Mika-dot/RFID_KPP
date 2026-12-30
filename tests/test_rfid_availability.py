@@ -60,6 +60,32 @@ class ReaderAvailabilityTests(unittest.TestCase):
             self.node.tick()
         return self.node.snapshot()
 
+    def test_latched_reader_during_qualified_trial_keeps_owner_without_confirmation(self):
+        from guardian.probation import BusinessProbation
+        node = self.node
+        node.updates.state.update(pending=True, trial_started=True, trial_started_at=time.time(),
+                                  qualification=dict(status="passed", sha="test"))
+        node.business_probation = BusinessProbation()
+        node.bus_metrics_at = time.monotonic()
+        node.bus_metrics = dict(rfid_pending=0, rfid_sent=38579, video_pending=0, video_sent=1552)
+        sample = health(connected=True)
+        fail(sample, "RfidReader", "business_flow", "rfid_business_flow_fault_latched")
+        self.assertTrue(self.observe(sample)["rfid_only"])
+        self.controller.tick()
+        self.store.grant.assert_called_once_with("b")
+        self.store.fault.assert_not_called()
+        node.updates.confirm.assert_not_called()
+        self.assertIsNone(node.healthy_since)
+        node.bus_metrics_at -= 30
+        self.assertFalse(self.observe(sample)["rfid_only"])
+        node.bus_metrics_at = time.monotonic()
+        node.bus_metrics["video_pending"] = 4
+        node.business_probation.assess(node.bus_metrics, node.bus_metrics_at - 130)
+        self.assertFalse(self.observe(sample)["rfid_only"])
+        node.bus_metrics["video_pending"] = 0
+        fail(sample, "Aggregator", "database", "timeout")
+        self.assertFalse(self.observe(sample)["rfid_only"])
+
     def test_outage_and_recovery_keep_epoch_without_false_readiness_or_failback(self):
         self.controller.policy.auto_failback = False
         self.assertTrue(self.observe(health(True, False))["healthy"])
