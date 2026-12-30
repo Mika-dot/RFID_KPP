@@ -8,7 +8,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from guardian.config import SERVICES, atomic_json
+from guardian.config import SERVICES, atomic_json, report_reads_enabled
+from guardian.degraded import rfid_only
 from guardian.probes import preflight, services_health
 from guardian.processes import Processes
 from guardian.repair import redact
@@ -55,6 +56,7 @@ class Node:
         self.preflight_result = {"ok": False, "checks": {"starting": False}}
         self.verified_since = None
         self.healthy_since = None
+        self.rfid_retry = None
         self.repair_path = Path(cfg["state_dir"]) / "repair-verification.json"
         self.repair_attempted = (json.loads(self.repair_path.read_text()).get("required", False)
                                  if self.repair_path.exists() else False)
@@ -106,6 +108,7 @@ class Node:
                                 "verified_sec": max(0, time.monotonic() - verified_since)
                                 if verified_since is not None else 0}
             result["replication_enabled"] = getattr(self, "replica", None) is not None
+            result["report_reads_enabled"] = report_reads_enabled(self.cfg)
             result["fallback_enabled"] = getattr(self, "fallback", None) is not None
             result["metadata_mirror"] = dict(getattr(self, "mirror_status", {"enabled": False}))
             result["controller"] = dict(getattr(self, "controller_status", {"owner": None, "valid": False, "at": 0}))
@@ -127,7 +130,7 @@ class Node:
             timing=getattr(getattr(self.telemetry,"recovery",None),"last",None)
             result["recovery_timing"] = dict(timing) if isinstance(timing,dict) else None
             if self.stop.is_set() or self.maintenance or result["operator_maintenance"]:
-                result.update(prepared=False, healthy=False)
+                result.update(prepared=False, healthy=False, rfid_only=False)
             return result
 
     def archive_replica(self, record, committed=False):
@@ -455,7 +458,8 @@ class Node:
                     self.bus_metrics_at = 0
                 self.telemetry.event("promoted", epoch=lease["epoch"])
         health = services_health() if owned and self.processes.children else {}
-        healthy = owned and self.processes.alive() and len(health) == 5 and all(h["ok"] for h in health.values())
+        running = owned and self.processes.alive()
+        healthy = running and len(health) == 5 and all(h["ok"] for h in health.values())
         now = time.monotonic()
         complete = True
         if owned and self.processes.children and self.updates.state.get("pending") and self.updates.state.get("trial_started") and hasattr(self, "business_probation"):
@@ -485,9 +489,24 @@ class Node:
         else:
             self.healthy_since = None
         with self.lock:
-            prepared = (self.preflight_result["ok"] and now-self.preflight_at < 90
-                        and not self.maintenance and not getattr(self, "operator_maintenance", False)
-                        and (healthy if owned else True))
+            local_ok = (self.preflight_result["ok"] and 0 <= now-self.preflight_at < 90
+                        and not self.maintenance and not getattr(self, "operator_maintenance", False))
+            prepared = local_ok and (healthy if owned else True)
+            # This exception can only retain an existing, verified installation.
+            # Never mask a probation failure or make it a promotion candidate.
+            retry = getattr(self, "rfid_retry", None)
+            recovering = bool(retry and retry[0] == lease["epoch"] and 0 <= now-retry[1] <= 15)
+            isolated = bool(running and local_ok and not healthy and not state["faulted"]
+                            and not self.updates.state.get("pending")
+                            and self.cfg.get("retain_on_rfid_outage", True) is True
+                            and rfid_only(health, recovering=recovering))
+            if not isolated:
+                self.rfid_retry = None
+            elif not health["RfidReader"]["ok"]:
+                self.rfid_retry = (lease["epoch"], now)
+        if isolated != bool(retry):
+            self.telemetry.event("rfid_local_recovery" if isolated else "rfid_local_recovery_ended",
+                                 epoch=lease["epoch"])
         if not owned and state["faulted"]:
             # A repair claim is ignored; independently observe post-repair preflight.
             if prepared and self.repair_attempted:
@@ -503,7 +522,7 @@ class Node:
         with self.lock:
             self.status = {"node": self.cfg["node_id"], "active": bool(owned and self.processes.children),
                            "healthy": bool(healthy), "prepared": bool(prepared), "epoch": lease["epoch"],
-                           "faulted": state["faulted"], "services": health,
+                           "faulted": state["faulted"], "services": health, "rfid_only": isolated,
                            "preflight": self.preflight_result}
             self.last_sample = now
 
@@ -516,7 +535,7 @@ class Node:
                 with self.mutation:
                     self.processes.stop()
                 with self.lock:
-                    self.status.update(active=False, healthy=False, prepared=False)
+                    self.status.update(active=False, healthy=False, prepared=False, rfid_only=False)
                     self.last_sample = time.monotonic()
                 self.telemetry.event("node_error", error=type(e).__name__)
             self.stop.wait(2)
@@ -584,6 +603,9 @@ class Node:
 
             def send(self, code, data, content_type="application/json"):
                 raw = (json.dumps(data, ensure_ascii=False,separators=(",",":")) if content_type == "application/json" else data).encode()
+                self.send_raw(code, raw, content_type)
+
+            def send_raw(self, code, raw, content_type="application/json"):
                 self.send_response(code)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(raw)))
@@ -602,6 +624,11 @@ class Node:
                     ready = s["healthy"] if s["active"] else s["prepared"] and not s["faulted"]
                     return self.send(200 if self.path == "/health" or ready else 503,
                                      {"status": "ok" if ready else "degraded",
+                                      "release_sha": s.get("release_sha"), "sample_age": s.get("sample_age"),
+                                      "rfid_only": s.get("rfid_only") is True,
+                                      "report_reads_enabled": s.get("report_reads_enabled") is True,
+                                      "pending": (s.get("update") or {}).get("pending") is True,
+                                      "qualification": (s.get("update") or {}).get("qualification"),
                                       **{k:s[k] for k in ("node", "active", "healthy", "prepared", "faulted", "epoch")}})
                 if not self.authenticated():
                     return self.send(401, {"error": "Unauthorized"})
@@ -638,6 +665,14 @@ class Node:
                     if not 0 < size <= (MAX_BODY if replica_request else 4096):
                         raise ValueError("InvalidBodySize")
                     data = json.loads(self.rfile.read(size))
+                    if self.path == "/reports/read":
+                        if not report_reads_enabled(node.cfg):
+                            return self.send(404, {"error": "NotFound"})
+                        if node.stop.is_set() or node.maintenance or node.operator_maintenance:
+                            return self.send(503, {"error": "InMaintenance"})
+                        from guardian.report_source import run
+                        code, raw = run(node.cfg, data)
+                        return self.send_raw(code, raw)
                     if replica_request and getattr(node, "replica", None) is not None:
                         if self.path == "/replica/put":
                             import shutil

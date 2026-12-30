@@ -70,6 +70,7 @@ class Telemetry:
         rows = {
             "perimeter_ha_active": int(status.get("active", False)),
             "perimeter_ha_ready": int(status.get("healthy", False)),
+            "perimeter_ha_rfid_local_recovery": int(status.get("rfid_only") is True),
             "perimeter_ha_prepared": int(status.get("prepared", False)),
             "perimeter_ha_faulted": int(status.get("faulted", False)),
             "perimeter_ha_epoch": status.get("epoch", 0),

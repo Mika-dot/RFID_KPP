@@ -466,6 +466,7 @@ class HealthReporter:
                 "last_success": iso_utc(self.last_success) if self.last_success else None,
             }
             if ready:
+                payload["fatal"] = bool(self.fatal)
                 payload["dependencies"] = deps
                 payload["metrics"] = dict(self.metrics)
                 from common.bus_statistics import snapshot as bus_snapshot

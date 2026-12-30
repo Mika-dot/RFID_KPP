@@ -12,6 +12,7 @@
   "failback_stable_sec": 120,
   "verify_sec": 60,
   "auto_update": true,
+  "retain_on_rfid_outage": true,
   "update_source": "D:\\Desktop\\RFID_KPP-main",
   "release_dir": "D:\\PerimeterHA\\releases",
   "lm_base_url": "http://172.31.0.153:49572/v1",

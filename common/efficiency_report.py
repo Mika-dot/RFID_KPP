@@ -348,8 +348,12 @@ def exceptions_text(report, *, include_series=True):
     return "В выбранном периоде нет барабанов с зарегистрированными RFID-метками; RFID KPI не рассчитывается."
 
 
+def source_note(report):
+    return report.get("source", {}).get("notice", "")
+
+
 def methodology_text(report):
-    return ('Периметр целиком: учёт уникальных серий складской выборки через RFID КПП и адресный склад. '
+    return (source_note(report)+" " if source_note(report) else "") + ('Периметр целиком: учёт уникальных серий складской выборки через RFID КПП и адресный склад. '
             'RFID КПП KPI: распознанные катушки / катушки, для которых получено точное сырое чтение и к этому чтению '
             'передана распорядка 1С с тем же полным EPC+TID. Это оценка обработки доступных данных, '
             'не процент физических считываний всех складских катушек. '
@@ -390,6 +394,11 @@ def email_parts(report):
             'Хронология заявок 1С, чтений, складских записей и журналов связи — в Excel.']
     if not report['totals']['tagged'] and not report.get('processing_coverage',{}).get('received'):
         blocks.insert(3,'RFID KPI не рассчитывается: доступных чтений с распорядкой нет.')
+    if source_note(report):
+        blocks[1] += "\n" + source_note(report)
+        if report['source'].get('mode') == 'reserve':
+            subject += ' (резервная копия)'
+            blocks[-1] = 'В Excel приведена сверка по сохранённым данным. Журналы связи и полная история чтений в копию не входят.'
     html=''.join(table_html(['Показатель','Результат / база','Эффективность'],executive_rows(report)) if i==2
                  else '<p>'+escape(text).replace('\n','<br>')+'</p>' for i,text in enumerate(blocks))
     return dict(subject=subject,text='\n\n'.join(blocks),html=html,blocks=blocks)
@@ -400,7 +409,8 @@ def preview_html(report):
     from common.efficiency_cases import short_scorecard, issue_counts, CATEGORY_NAMES
     if 'reconciliation' not in report:
         report = reconcile(report)
-    return (f'<h3>Работа КПП «Периметр»</h3><p>Период: {period_text(report)}</p>'
+    notice = '<p class="report-source"><strong>'+escape(source_note(report))+'</strong></p>' if source_note(report) else ''
+    return notice + (f'<h3>Работа КПП «Периметр»</h3><p>Период: {period_text(report)}</p>'
             + table_html(['Показатель', 'Учтено', 'База', 'Результат', 'Что измерено'], short_scorecard(report))
             + table_html(['Расхождение', 'Катушек'],
                          [[CATEGORY_NAMES[code], count] for code, count in issue_counts(report).items()])
