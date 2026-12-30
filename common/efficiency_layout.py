@@ -3,7 +3,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 import re
 
-from common.efficiency_report import HEADERS, methodology_text, period_text, summary_rows, percent
+from common.efficiency_report import HEADERS, methodology_text, period_text, summary_rows, percent, source_note
 from common.efficiency_diagnostics import history_text
 from common.efficiency_cases import CATEGORY_NAMES, issue_counts, needs_review, short_scorecard, activity_window
 
@@ -26,6 +26,8 @@ def main_sheet(report, Sheet):
     sheet.one_page = True
     sheet.text('КПП «ПЕРИМЕТР». ЭФФЕКТИВНОСТЬ', 1)
     sheet.text('Период: '+period_text(report)+' (МСК)')
+    if source_note(report):
+        sheet.text(source_note(report), 10 if report['source']['mode'] == 'reserve' else 0)
     sheet.row(height=8)
     n = sheet.row(['Показатель', '', 'Учтено', 'База', 'Результат', 'Что измерено'], 2, 30)
     sheet.merges.append(f'A{n}:B{n}')

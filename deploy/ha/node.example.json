@@ -12,6 +12,7 @@
   "verify_sec": 60,
   "min_free_bytes": 2147483648,
   "auto_update": true,
+  "retain_on_rfid_outage": true,
   "update_source": "/opt/perimeter/source",
   "release_dir": "/opt/perimeter/releases",
   "update_poll_sec": 60,

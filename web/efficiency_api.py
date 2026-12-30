@@ -14,7 +14,7 @@ import secrets
 import threading
 import time
 
-from flask import Response, jsonify, request
+from common.report_status import ReportConfigurationError, ReportFailure, ReportLimit, checking, sql_reason
 
 from common.efficiency_report import (add_raw_evidence, build_efficiency_report, email_parts, local_time, methodology_text,
                                       preview_html, validate_period)
@@ -33,6 +33,20 @@ def sql_table(value):
 
 
 def read_rows(connection, query, params, limit):
+    # All callers issue SELECT on READ COMMITTED, autocommit connections.
+    # Retry a single server-confirmed lock failure with a NEW result set.
+    try:
+        return _read_once(connection, query, params, limit)
+    except Exception as exc:
+        reason = sql_reason(exc)
+        if reason not in {"lock", "deadlock"} or not query.lstrip().upper().startswith("SELECT "):
+            raise
+        log.warning("report_read_retry reason=%s", reason)
+        time.sleep(0.25)
+        return _read_once(connection, query, params, limit)
+
+
+def _read_once(connection, query, params, limit):
     cursor = connection.cursor()
     try:
         cursor.execute(query, *params)
@@ -44,18 +58,31 @@ def read_rows(connection, query, params, limit):
                 return rows
             rows.extend(dict(zip(columns, row)) for row in batch)
             if len(rows) > limit:
-                raise ValueError('Объём данных превышает лимит отчёта; сократите период. Неполный отчёт не выдаётся.')
+                raise ReportLimit('Объём данных превышает лимит отчёта; сократите период. Неполный отчёт не выдаётся.')
     finally:
         cursor.close()
 
 
-def fetch_efficiency_report(base, date_from, date_to):
-    """Read complete sources, fail closed on SQL errors/truncation.
+def report_connection(base, destination):
+    if not destination:
+        raise ReportConfigurationError('Не настроено подключение к БД отчёта')
+    conn = base.pyodbc.connect(destination, timeout=5, autocommit=True, readonly=True)
+    try:
+        conn.timeout = 30
+        cur = conn.cursor()
+        try:
+            cur.execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
+            cur.execute('SET LOCK_TIMEOUT 2000')
+        finally:
+            cur.close()
+    except Exception:
+        conn.close()
+        raise
+    return conn
 
-    Separate task DB follows the existing aggregator's KPP_TASK_CONN_STR.
-    Do not use base.db_connect: its operational UI wrapper sets dirty reads.
-    Reporting connections use READ COMMITTED with bounded lock waits.
-    """
+
+def read_inputs(base, date_from, date_to, *, passages=False):
+    """Common SELECT-only inputs. Keep the historical registry and saved links."""
     validate_period(date_from, date_to)
     start = datetime.combine(date_from, datetime.min.time())
     end = datetime.combine(date_to + timedelta(days=1), datetime.min.time())
@@ -65,34 +92,18 @@ def fetch_efficiency_report(base, date_from, date_to):
     task_table = sql_table(base.Config.TASK_TABLE)
     task_destination = os.getenv('KPP_TASK_CONN_STR') or base.Config.DB_CONN_STR
 
-    def connect(destination):
-        if not destination:
-            raise ValueError('Не настроено подключение к БД отчёта')
-        conn = base.pyodbc.connect(destination, timeout=5, autocommit=True, readonly=True)
-        try:
-            conn.timeout = 30
-            cur = conn.cursor()
-            try:
-                cur.execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
-                cur.execute('SET LOCK_TIMEOUT 2000')
-            finally:
-                cur.close()
-        except Exception:
-            conn.close()
-            raise
-        return conn
-
-    with closing(connect(task_destination)) as conn:
+    with checking("warehouse"), closing(report_connection(base, task_destination)) as conn:
         warehouse = read_rows(conn, f'''SELECT Id,Dt,Tag,Ids,SeriesNumber FROM {warehouse_table}
             WHERE Dt>=? AND Dt<? ORDER BY Dt,Id''', (start, end), 50000)
-        # Historical registrations are essential (e.g. a May tag on an October
-        # receipt). Never apply the aggregator's recent task cache window here.
-        # Keep later registrations for chronology. The pure projection still
-        # enforces the receipt cutoff for the RFID denominator.
-        registry = read_rows(conn, f'''SELECT Id,Dt,Tag,Ids,SeriesNumber FROM {task_table}
-            ORDER BY Id''', (), 500000)
-    with closing(connect(base.Config.DB_CONN_STR)) as conn:
-        fields = EVENT_FIELDS
+        with checking("registry"):
+            # Historical registrations are essential (e.g. a May tag on an October
+            # receipt). Never apply the aggregator's recent task cache window here.
+            # Keep later registrations for chronology. The pure projection still
+            # enforces the receipt cutoff for the RFID denominator.
+            registry = read_rows(conn, f'''SELECT Id,Dt,Tag,Ids,SeriesNumber FROM {task_table}
+                ORDER BY Id''', (), 500000)
+    with checking("events"), closing(report_connection(base, base.Config.DB_CONN_STR)) as conn:
+        fields = PASSAGE_FIELDS if passages else EVENT_FIELDS
         condition = "ISNULL(RfidReadCount,0)>0 AND ISNULL(SessionCloseReason,'') NOT IN ('WAREHOUSE_ONLY','SUPERSEDED_BY_KPP')"
         events = read_rows(conn, f'''SELECT {fields} FROM {event_table}
             WHERE FirstSeen>=? AND FirstSeen<? AND {condition} ORDER BY EventId''',
@@ -108,28 +119,40 @@ def fetch_efficiency_report(base, date_from, date_to):
             (start-timedelta(hours=window), start), 200000)
         by_id.update((row['EventId'], row) for row in spanning)
         if len(by_id) > 200000:
-            raise ValueError('Слишком много событий; сократите период. Неполный отчёт не выдаётся.')
+            raise ReportLimit('Слишком много событий; сократите период. Неполный отчёт не выдаётся.')
         for offset in range(0, len(ids), 500):
             batch = ids[offset:offset+500]
             linked = read_rows(conn, f'''SELECT {fields} FROM {event_table}
                 WHERE WarehouseId IN ({','.join('?' for _ in batch)}) AND {condition}''', batch, 200000)
             by_id.update((row['EventId'], row) for row in linked)
             if len(by_id) > 200000:
-                raise ValueError('Слишком много событий; сократите период. Неполный отчёт не выдаётся.')
-        report = build_efficiency_report(warehouse, registry, by_id.values(), date_from, date_to, window_hours=window)
-        report['events_checked'] = True
+                raise ReportLimit('Слишком много событий; сократите период. Неполный отчёт не выдаётся.')
+        if passages:
+            return warehouse, registry, list(by_id.values()), None
         try:
             processing = fetch_processing_summary(conn, start, end)
         except Exception as exc:
             processing = dict(checked=False)
             log.warning('processing_log_check_failed error_class=%s', type(exc).__name__)
+    return warehouse, registry, list(by_id.values()), processing
+
+
+def fetch_efficiency_report(base, date_from, date_to):
+    """Report queries are independent of the dashboard's dirty-read wrapper."""
+    warehouse, registry, events, processing = read_inputs(base, date_from, date_to)
+    with checking("calculation"):
+        report = build_efficiency_report(warehouse, registry, events, date_from, date_to)
+        report['events_checked'] = True
+    event_table = sql_table(os.getenv('KPP_EVENT_TABLE', 'dbo.KPP_ReelEvents'))
     # The antenna writer can use a different DB from the Web/Aggregator.
     raw_destination = os.getenv('RFID_DB_CONNECTION') or base.Config.DB_CONN_STR
     raw_table = sql_table(os.getenv('KPP_RFID_TABLE', 'dbo.RFID_Tags'))
-    with closing(connect(raw_destination)) as conn:
+    with checking("raw_summary"), closing(report_connection(base, raw_destination)) as conn:
         report['raw_source'] = fetch_raw_summary(conn, report, raw_table)
-        raw_rows = fetch_raw_evidence(conn, report, raw_table)
-        report = add_raw_evidence(report, raw_rows)
+        with checking("raw"):
+            raw_rows = fetch_raw_evidence(conn, report, raw_table)
+        with checking("calculation"):
+            report = add_raw_evidence(report, raw_rows)
         if processing.get('cursor') is not None:
             try:
                 processing.update(fetch_raw_progress(conn, report, raw_table, processing['cursor']))
@@ -146,7 +169,8 @@ def fetch_efficiency_report(base, date_from, date_to):
         except Exception as exc:
             report['delivery'] = dict(checked=False)
             log.warning('delivery_check_failed error_class=%s', type(exc).__name__)
-        report = reconcile(report, history, processing=processing)
+        with checking("calculation"):
+            report = reconcile(report, history, processing=processing)
         try:
             case_raw = fetch_case_raw(conn, report, raw_table)
         except Exception as exc:
@@ -158,18 +182,23 @@ def fetch_efficiency_report(base, date_from, date_to):
             activity = None
             log.warning('reader_activity_check_failed error_class=%s', type(exc).__name__)
     try:
-        with closing(connect(base.Config.DB_CONN_STR)) as conn:
-            case_events = fetch_case_events(conn, report, event_table, by_id.values())
+        with closing(report_connection(base, base.Config.DB_CONN_STR)) as conn:
+            case_events = fetch_case_events(conn, report, event_table, events)
     except Exception as exc:
         case_events = None
         log.warning('case_events_check_failed error_class=%s', type(exc).__name__)
-    report['communications']=read_reader_communications(report)
-    return attach_case_analysis(report, case_raw, activity, case_events)
+    with checking("calculation"):
+        report['communications'] = read_reader_communications(report)
+        return attach_case_analysis(report, case_raw, activity, case_events)
 
 
 EVENT_FIELDS = ('EventId,SourceTag,EPC,TID,FirstSeen,LastSeen,FinalDirection,RfidReadCount,'
                 'SessionCloseReason,WarehouseId,IsReel,Task1CId,Task1CDt,TaskMatchType,'
                 'ReelClassification,ObjectType,CreatedAt,CompletedAt,RfidMinRawId,RfidMaxRawId')
+
+
+PASSAGE_FIELDS = (EVENT_FIELDS + ',EventKey,Task1CDocIds,WarehouseDt,WarehouseDocIds,ConfidencePct,'
+                  'ConsensusCode,WarningFlags,PassageGroupKey,GroupReelCount,VideoEventId')
 
 
 def fetch_case_raw(connection, report, raw_table):
@@ -180,7 +209,7 @@ def fetch_case_raw(connection, report, raw_table):
     """
     epcs = sorted({tag[:24] for tag in case_tags(report) if re.fullmatch('[0-9A-F]{48}', tag)})
     if len(epcs) > 10000:
-        raise ValueError('Слишком много меток для разбора катушек')
+        raise ReportLimit('Слишком много меток для разбора катушек')
     rows = []
     for offset in range(0, len(epcs), 200):
         batch = epcs[offset:offset+200]
@@ -196,7 +225,7 @@ def fetch_case_raw(connection, report, raw_table):
             GROUP BY r.EPC,r.TID,r.Antenna,CONVERT(date,r.RecordTime)'''
         rows.extend(read_rows(connection, sql, batch, 100000))
         if len(rows) > 100000:
-            raise ValueError('Слишком много групп истории для разбора катушек')
+            raise ReportLimit('Слишком много групп истории для разбора катушек')
     # All fields returned to the report must remain JSON serializable.
     for row in rows:
         row['Day'] = str(row['Day'])
@@ -218,7 +247,7 @@ def fetch_reader_activity(connection, report, raw_table):
 def fetch_case_events(connection, report, event_table, known):
     tags = sorted(case_tags(report))
     if len(tags) > 10000:
-        raise ValueError('Слишком много меток для истории событий')
+        raise ReportLimit('Слишком много меток для истории событий')
     result = {str(row['EventId']): row for row in known}
     for offset in range(0, len(tags), 200):
         batch = tags[offset:offset+200]
@@ -227,7 +256,7 @@ def fetch_case_events(connection, report, event_table, known):
             AND ISNULL(SessionCloseReason,'') NOT IN ('WAREHOUSE_ONLY','SUPERSEDED_BY_KPP')''', batch, 100000)
         result.update((str(row['EventId']), row) for row in rows)
         if len(result) > 200000:
-            raise ValueError('Слишком много событий для разбора катушек')
+            raise ReportLimit('Слишком много событий для разбора катушек')
     return list(result.values())
 
 
@@ -252,7 +281,7 @@ def fetch_raw_evidence(connection, report, raw_table):
                 raise ValueError('Некорректная длина полной RFID-метки в реестре')
             candidates.add(tag)
     if len(candidates) > 100000:
-        raise ValueError('Слишком много RFID-меток; сократите период. Неполный отчёт не выдаётся.')
+        raise ReportLimit('Слишком много RFID-меток; сократите период. Неполный отчёт не выдаётся.')
     candidates = sorted(candidates)
     rows = []
     for offset in range(0, len(candidates), 200):
@@ -307,7 +336,7 @@ def fetch_raw_history(connection, report, raw_table):
                    for tag in set(row['registered_tags'])-set(row['ambiguous_tags'])
                    if re.fullmatch('[0-9A-F]{48}', tag)})
     if len(tags) > 10000:
-        raise ValueError('Слишком много меток для проверки истории')
+        raise ReportLimit('Слишком много меток для проверки истории')
     start, end = raw_period(report)
     rows = []
     for offset in range(0, len(tags), 200):
@@ -387,7 +416,7 @@ class ReportJobs:
         self.slot = threading.BoundedSemaphore(1)
         self.jobs = {}
 
-    def start(self, date_from, date_to, details=True):
+    def start(self, date_from, date_to, details=True, *, archive_only=False):
         if not self.slot.acquire(blocking=False):
             return None
         token = secrets.token_urlsafe(24)
@@ -400,20 +429,24 @@ class ReportJobs:
 
         def work():
             try:
-                report = self.loader(date_from, date_to)
-                email = email_parts(report)
-                result = dict(status='ready', report=report, email=email,
-                              xlsx=generate_efficiency_xlsx(report, details), html=preview_html(report))
+                report = (self.loader(date_from, date_to, archive_only=True) if archive_only
+                          else self.loader(date_from, date_to))
+                with checking('preview'):
+                    email, preview = email_parts(report), preview_html(report)
+                with checking('excel'):
+                    xlsx = generate_efficiency_xlsx(report, details)
+                result = dict(status='ready', report=report, email=email, xlsx=xlsx, html=preview)
                 log.info('report_ready from=%s to=%s total=%s tagged=%s detected=%s history_checked=%s duration_sec=%.3f',
                          date_from, date_to, report['totals']['total'], report['totals']['tagged'],
                          report['totals']['detected'], report.get('reconciliation', {}).get('history_checked'), time.monotonic()-now)
-            except ValueError as exc:
-                result = dict(status='error', error=str(exc))
-                log.warning('report_validation_failed from=%s to=%s error_class=%s', date_from, date_to, type(exc).__name__)
+            except ReportFailure as exc:
+                result = dict(status='error', stage=exc.stage, reason=exc.reason,
+                              error=str(exc)+' Неполный отчёт не выдан.')
+                log.warning('report_failed from=%s to=%s stage=%s reason=%s',
+                            date_from, date_to, exc.stage, exc.reason)
             except Exception as exc:
-                # ODBC errors can include connection details. Never expose them
-                # in the browser, a letter, a workbook or public logs.
-                result = dict(status='error', error='Не удалось прочитать все источники БД. Повторите формирование или обратитесь к администратору; неполный отчёт не выдан.')
+                # SQL driver errors and malformed data may include private values.
+                result = dict(status='error', error='Не удалось сформировать отчёт. Повторите попытку или обратитесь к администратору.')
                 log.warning('report_failed from=%s to=%s error_class=%s', date_from, date_to, type(exc).__name__)
             finally:
                 with self.lock:
@@ -440,7 +473,38 @@ class ReportJobs:
             return dict(job)
 
 
+def parse_request(payload):
+    if not isinstance(payload, dict):
+        raise ValueError('Укажите даты от и до')
+    raw_from, raw_to = payload.get('date_from'), payload.get('date_to')
+    if not all(isinstance(value, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', value) for value in (raw_from, raw_to)):
+        raise ValueError('Укажите даты в формате ГГГГ-ММ-ДД')
+    date_from, date_to = date.fromisoformat(raw_from), date.fromisoformat(raw_to)
+    validate_period(date_from, date_to)
+    details = payload.get('include_details', True)
+    if type(details) is not bool:
+        raise ValueError('Некорректный параметр подробной сверки')
+    return date_from, date_to, details
+
+
+def job_payload(job, token):
+    if job['status'] != 'ready':
+        return {key: job[key] for key in ('status', 'error', 'stage', 'reason') if key in job}
+    report = job['report']
+    return dict(status='ready',version=report['version'], source=report.get('source'), html=job['html'], email={key: job['email'][key] for key in ('subject', 'text', 'html')},
+                      methodology=methodology_text(report), generated_at=report['generated_at'],
+                      totals=report['totals'], days=report['days'],
+                      source_checks=dict(reader=report['raw_checked']), diagnostics=report['diagnostics'],
+                      raw_stats=report['raw_stats'], raw_source=report.get('raw_source'),
+                      reconciliation=report.get('reconciliation'),
+                      delivery=report.get('delivery'),
+                      software_kpi=report.get('processing_coverage'),accountability=report.get('accountability'),
+                      communications=report.get('communications'),
+                      download_url=f'/api/efficiency-report/{token}/download')
+
+
 def install(base):
+    from flask import Response, jsonify, request
     jobs = ReportJobs(lambda date_from, date_to: fetch_efficiency_report(base, date_from, date_to))
 
     def reply(data, status=200):
@@ -453,16 +517,7 @@ def install(base):
     def efficiency_start():
         payload = request.get_json(silent=True)
         try:
-            if not isinstance(payload, dict):
-                raise ValueError('Укажите даты от и до')
-            raw_from, raw_to = payload.get('date_from'), payload.get('date_to')
-            if not all(isinstance(value, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', value) for value in (raw_from, raw_to)):
-                raise ValueError('Укажите даты в формате ГГГГ-ММ-ДД')
-            date_from, date_to = date.fromisoformat(raw_from), date.fromisoformat(raw_to)
-            validate_period(date_from, date_to)
-            details = payload.get('include_details', True)
-            if type(details) is not bool:
-                raise ValueError('Некорректный параметр подробной сверки')
+            date_from, date_to, details = parse_request(payload)
         except (ValueError, TypeError) as exc:
             return reply(dict(error=str(exc)), 400)
         token = jobs.start(date_from, date_to, details)
@@ -475,19 +530,7 @@ def install(base):
         job = jobs.get(token)
         if job is None:
             return reply(dict(error='Отчёт истёк или сменился рабочий узел. Сформируйте его заново.'), 404)
-        if job['status'] != 'ready':
-            return reply({key: job[key] for key in ('status', 'error') if key in job})
-        report = job['report']
-        return reply(dict(status='ready',version=report['version'], html=job['html'], email={key: job['email'][key] for key in ('subject', 'text', 'html')},
-                          methodology=methodology_text(report), generated_at=report['generated_at'],
-                          totals=report['totals'], days=report['days'],
-                          source_checks=dict(reader=report['raw_checked']), diagnostics=report['diagnostics'],
-                          raw_stats=report['raw_stats'], raw_source=report.get('raw_source'),
-                          reconciliation=report.get('reconciliation'),
-                          delivery=report.get('delivery'),
-                          software_kpi=report.get('processing_coverage'),accountability=report.get('accountability'),
-                          communications=report.get('communications'),
-                          download_url=f'/api/efficiency-report/{token}/download'))
+        return reply(job_payload(job, token))
 
     @base.app.route('/api/efficiency-report/<token>/download')
     def efficiency_download(token):

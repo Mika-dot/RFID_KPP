@@ -29,7 +29,7 @@ DIALOG = r"""
   <div class="modal-card">
     <div class="modal-head">
       <div><h3 class="modal-title" id="efficiencyTitle">Отчёт эффективности «Периметра»</h3>
-      <div class="modal-sub">Периметр целиком и RFID-блок: метки 1С против сырых чтений антенны за весь выбранный период.</div></div>
+      <div class="modal-sub">Сверка склада, распорядок 1С и чтений антенны. KPI показывает, сколько катушек КПП распознал при наличии чтения и своевременной распорядки.</div></div>
       <button class="btn-light" onclick="closeEfficiencyModal()">Закрыть</button>
     </div>
     <div class="modal-body">
@@ -101,7 +101,7 @@ document.getElementById('efficiencyForm').addEventListener('submit', async event
   document.getElementById('efficiencyOutput').hidden = true;
   status.textContent='Формируется отчёт: сверка склада, меток 1С, исходных чтений RFID Reader и событий КПП…';
   try {
-    const started = await efficiencyRequest('/api/efficiency-report', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({date_from:from,date_to:to,include_details:document.getElementById('efficiencyDetails').checked})});
+    const started = await efficiencyRequest('/api/efficiency-report', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({date_from:from,date_to:to,archive_only:document.getElementById('efficiencyArchive')?.checked===true,include_details:document.getElementById('efficiencyDetails').checked})});
     efficiencyJob = started.job_id;
     const deadline = Date.now()+10*60*1000;
     while (run === efficiencyRun) {
@@ -117,7 +117,7 @@ document.getElementById('efficiencyForm').addEventListener('submit', async event
         document.getElementById('efficiencyDownload').href=data.download_url;
         document.getElementById('efficiencyMethod').textContent=data.methodology;
         document.getElementById('efficiencyOutput').hidden=false;
-        status.textContent='Готово. Сформировано: '+new Date(data.generated_at).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК. Результат доступен 15 минут.';
+        status.textContent=(data.source?.mode==='reserve'?'Готово по резервной копии. ':'Готово. ')+'Сформировано: '+new Date(data.generated_at).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК. Результат доступен 15 минут.';
         break;
       }
       await new Promise(resolve => setTimeout(resolve,1000));

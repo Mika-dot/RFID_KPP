@@ -47,6 +47,17 @@ def ready(port):
         return False
 
 
+def reports_ready(port, release):
+    """Only for a gateway explicitly configured with its own report store."""
+    try:
+        with urlopen("http://127.0.0.1:"+str(port)+"/health/reports", timeout=4) as response:
+            data = json.loads(response.read(4096))
+            return (response.status == 200 and isinstance(data, dict) and data.get("configured") is True
+                    and data.get("status") == "available" and data.get("release_sha") == release)
+    except (OSError, HTTPError, ValueError):
+        return False
+
+
 def install(root,python,configs,env_file,release):
     if sys.platform!="linux" or os.geteuid()!=0:
         raise RuntimeError("LinuxRootRequired")
@@ -56,10 +67,13 @@ def install(root,python,configs,env_file,release):
     if run(["git","-C",str(root),"rev-parse","HEAD"]).stdout.strip()!=release or run(["git","-C",str(root),"status","--porcelain"]).stdout.strip():
         raise RuntimeError("CleanExactReleaseRequired")
     ports={}
+    host_reports = False
     for kind,config in configs.items():
         if config.is_symlink() or not config.is_file():
             raise RuntimeError("DeploymentConfigRequired")
         value=json.loads(config.read_text(encoding="utf-8-sig"))
+        if kind == "gateway" and value.get("report_reserve") is not None:
+            host_reports = True
         ports[kind]=value.get("port",SERVICES[kind][1])
         if type(ports[kind]) is not int or not 1<=ports[kind]<=65535:
             raise ValueError("InvalidServicePort")
@@ -83,10 +97,17 @@ def install(root,python,configs,env_file,release):
         run(["systemctl","daemon-reload"])
         for kind,entry in saved.items():
             run(["systemctl","enable",entry["name"]]);run(["systemctl","restart",entry["name"]])
-        deadline=time.monotonic()+45
+        # Initial cover may require a full bounded SQL export. For a configured
+        # report gateway check the local cache and exact release independently.
+        deadline=time.monotonic()+(310 if host_reports else 45)
         while time.monotonic()<deadline:
-            if all(ready(ports[k]) for k in configs):
-                return {"services_ready":list(configs),"release":release}
+            if all(reports_ready(ports[k], release) if k == "gateway" and host_reports
+                   else ready(ports[k]) for k in configs):
+                result = {"services_ready":list(configs),"release":release}
+                if host_reports:
+                    result["report_reserve_ready"] = True
+                    result["live_owner_ready"] = ready(ports["gateway"])
+                return result
             time.sleep(1)
         raise RuntimeError("IndependentServicesNotReady")
     except Exception:

@@ -18,6 +18,12 @@ SERVICES = {
 _JSON_REPLACE_LOCK = threading.Lock()
 
 
+def report_reads_enabled(cfg):
+    # Existing HA installations already opt into authenticated fallback data.
+    # An explicit False always disables the report source on this node.
+    return cfg.get("report_reads_enabled", cfg.get("fallback_enabled", False)) is True
+
+
 def read_config(path):
     cfg = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     required = ("node_id", "root", "state_dir", "python", "nodes")
@@ -38,6 +44,10 @@ def read_config(path):
         raise ValueError("hardware_fencing_required must be boolean")
     if type(cfg.get("auto_failback", False)) is not bool:
         raise ValueError("auto_failback must be boolean")
+    if type(cfg.get("report_reads_enabled", False)) is not bool:
+        raise ValueError("report_reads_enabled must be boolean")
+    if type(cfg.get("retain_on_rfid_outage", True)) is not bool:
+        raise ValueError("retain_on_rfid_outage must be boolean")
     cfg["root"] = str(Path(cfg["root"]).resolve())
     cfg["state_dir"] = str(Path(cfg["state_dir"]).resolve())
     token = os.environ.get("PERIMETER_HA_TOKEN", "")

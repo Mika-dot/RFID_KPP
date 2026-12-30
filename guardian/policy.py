@@ -9,6 +9,7 @@ class Observation:
     healthy: bool = False
     faulted: bool = False
     reachable: bool = False
+    rfid_only: bool = False
 
 
 class Policy:
@@ -40,9 +41,13 @@ class Policy:
             obs = observations.get(current, Observation())
             if not obs.reachable or obs.faulted:
                 current = None
+            elif obs.rfid_only and not obs.healthy:
+                # Renew this owner only. Do not mark it proven, admit a planned
+                # handoff, or promote a peer just to retry the same peripheral.
+                return current
             elif not obs.healthy and lease["age"] >= self.startup_seconds:
                 current = None
-            # Once an active stack has been healthy, ANY degraded sample faults it.
+            # All other degraded samples still fault a previously healthy stack.
             elif not obs.healthy and current in self.proven:
                 current = None
             if obs.healthy:

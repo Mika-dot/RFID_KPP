@@ -126,8 +126,13 @@ class Controller:
             state = self.store.node_state(nid)
             healthy = (s.get("healthy") and s.get("active") and lease["valid"]
                        and lease["owner"] == nid and s.get("epoch") == lease["epoch"])
+            isolated = (lease["valid"] and lease["owner"] == nid and s.get("epoch") == lease["epoch"]
+                        and s.get("rfid_only") is True and s.get("active") is True
+                        and s.get("healthy") is False and s.get("faulted") is False
+                        and s.get("operator_maintenance") is False and s.get("fencing_protocol") == 2
+                        and type(s.get("sample_age")) in (int, float) and 0 <= s["sample_age"] <= 10)
             observations[nid] = Observation(bool(s.get("prepared")), bool(healthy),
-                                             state["faulted"], bool(s))
+                                             state["faulted"], bool(s), rfid_only=isolated)
         chosen = self.policy.choose(lease, observations, time.monotonic())
         # Expiry fences writes but does not erase the previous node's identity.
         # Retain it so an unreachable former owner is quarantined and repaired,
